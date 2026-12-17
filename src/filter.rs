@@ -15,6 +15,7 @@ pub struct FilterConfig {
     pub max_level: i32,
     pub max_ref_length: usize,
     pub max_allele_length: usize,
+    pub threads: usize,
     pub debug: bool,
 }
 
@@ -24,9 +25,19 @@ impl Default for FilterConfig {
             max_level: i32::MAX,
             max_ref_length: usize::MAX,
             max_allele_length: usize::MAX,
+            threads: 1,
             debug: false,
         }
     }
+}
+
+#[inline]
+fn log_popped(id: &[u8], pos: u64) {
+    eprintln!(
+        "popped {} {}",
+        String::from_utf8_lossy(id),
+        pos.saturating_sub(1)
+    );
 }
 
 fn for_each_line(
@@ -90,18 +101,19 @@ fn filter_lines_to<W: Write>(
     Ok(())
 }
 
-/// Runs the backwards-compatible two-pass bubble filter matching `vcfbub 0.1.2`.
+/// Runs the two-pass bubble filter matching `vcfbub 0.1.2`.
 pub fn run_two_pass<W: Write>(
     input_path: &Path,
     writer: &mut W,
     config: &FilterConfig,
 ) -> io::Result<()> {
     let need_alt = config.max_allele_length != usize::MAX;
+    let threads = config.threads.max(1);
     let mut flags: Vec<u8> = Vec::new();
     let mut popped_bubbles: FxHashSet<Box<[u8]>> = FxHashSet::default();
     let mut scratch = Vec::new();
 
-    let mut r1 = InputReader::from_path(input_path)?;
+    let mut r1 = InputReader::from_path(input_path, threads)?;
     for_each_line(&mut r1, &mut scratch, |line| {
         if line[0] == b'#' {
             return Ok(());
@@ -113,11 +125,7 @@ pub fn run_two_pass<W: Write>(
 
         if max_length > config.max_allele_length || ref_length > config.max_ref_length {
             if config.debug {
-                eprintln!(
-                    "popped {} {}",
-                    String::from_utf8_lossy(fields.id),
-                    fields.pos.saturating_sub(1)
-                );
+                log_popped(fields.id, fields.pos);
             }
             popped_bubbles.insert(Box::from(fields.id));
             flags.push(FLAG_POPPED);
@@ -130,7 +138,7 @@ pub fn run_two_pass<W: Write>(
     let no_popped = popped_bubbles.is_empty();
     let mut idx2 = 0usize;
 
-    let mut r2 = InputReader::from_path(input_path)?;
+    let mut r2 = InputReader::from_path(input_path, threads)?;
     filter_lines_to(&mut r2, writer, &mut scratch, |line| {
         if line[0] == b'#' {
             return Ok(true);
@@ -147,6 +155,43 @@ pub fn run_two_pass<W: Write>(
         let fields = parse_vcf_fields(line)?;
         Ok(parse_ps(fields.info).is_some_and(|ps| popped_bubbles.contains(ps))
             && !popped_bubbles.contains(fields.id))
+    })?;
+
+    writer.flush()
+}
+
+/// Runs single-pass streaming filtering matching `vcfbub 0.1.2`
+/// (assumes parent snarls precede their children).
+pub fn run_streaming<W: Write>(
+    reader: &mut InputReader<'_>,
+    writer: &mut W,
+    config: &FilterConfig,
+) -> io::Result<()> {
+    let need_alt = config.max_allele_length != usize::MAX;
+    let mut popped_bubbles: FxHashSet<Box<[u8]>> = FxHashSet::default();
+    let mut scratch = Vec::new();
+
+    filter_lines_to(reader, writer, &mut scratch, |line| {
+        if line[0] == b'#' {
+            return Ok(true);
+        }
+        let fields = parse_vcf_fields(line)?;
+        let (ref_length, max_length) =
+            compute_ref_and_max_allele(fields.ref_allele, fields.alt_field, need_alt);
+
+        if max_length > config.max_allele_length || ref_length > config.max_ref_length {
+            if config.debug {
+                log_popped(fields.id, fields.pos);
+            }
+            popped_bubbles.insert(Box::from(fields.id));
+            return Ok(false);
+        }
+
+        let level = parse_lv(fields.info)?;
+        if level <= config.max_level {
+            return Ok(true);
+        }
+        Ok(parse_ps(fields.info).is_some_and(|ps| popped_bubbles.contains(ps)))
     })?;
 
     writer.flush()
