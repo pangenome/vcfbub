@@ -668,3 +668,191 @@ fn multi_chunk_bgzf_monster_line_in_two_pass_and_streaming() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn max_alleles_and_max_total_alt_length_pop_complex_bubbles() {
+    let mut vcf = String::from(VCF_HEADER);
+    // 4 ALTs -> popped by max_alleles=3, promoting nested child
+    vcf.push_str(&make_record("chr1", 100, "tangle", "A", "C,G,T,AA", "LV=0"));
+    vcf.push_str(&make_record("chr1", 110, "tangle_child", "A", "G", "LV=1;PS=tangle"));
+    // 2 ALTs totaling 15 bp -> kept by max_alleles=3, popped by max_total_alt_length=10
+    vcf.push_str(&make_record("chr1", 200, "two_mid", "A", "CCCCCCCC,GGGGGGG", "LV=0"));
+    vcf.push_str(&make_record("chr1", 210, "mid_child", "A", "T", "LV=1;PS=two_mid"));
+    // Small 2-ALT site -> always kept
+    vcf.push_str(&make_record("chr1", 300, "small", "A", "C,G", "LV=0"));
+
+    let cfg_alleles = FilterConfig {
+        max_level: 0,
+        max_alleles: 3,
+        ..Default::default()
+    };
+    let out_alleles = run_two_pass_str(&vcf, &cfg_alleles);
+    assert_eq!(data_ids(&out_alleles), vec!["tangle_child", "two_mid", "small"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg_alleles), out_alleles);
+
+    let cfg_total = FilterConfig {
+        max_level: 0,
+        max_total_alt_length: 10,
+        ..Default::default()
+    };
+    let out_total = run_two_pass_str(&vcf, &cfg_total);
+    assert_eq!(data_ids(&out_total), vec!["tangle", "mid_child", "small"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg_total), out_total);
+}
+
+#[test]
+fn strip_info_drops_at_header_and_tags() {
+    let hdr = String::from(
+        "##fileformat=VCFv4.2\n\
+         ##INFO=<ID=AT,Number=R,Type=String,Description=\"Allele traversal\">\n\
+         ##INFO=<ID=LV,Number=1,Type=Integer,Description=\"Level\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+    );
+    let mut vcf = hdr;
+    vcf.push_str("chr1\t10\ts1\tA\tC\t60\tPASS\tAT=>1>2;LV=0\tGT\t0|1\n");
+    vcf.push_str("chr1\t20\ts2\tA\tG\t60\tPASS\tLV=0;AT=>3>4\tGT\t1|1\n");
+    vcf.push_str("chr1\t30\ts3\tA\tT\t60\tPASS\tAT=>5>6\tGT\t0|0\n");
+
+    let cfg = FilterConfig {
+        max_level: 0,
+        strip_info: vec![Box::from(&b"AT"[..])],
+        ..Default::default()
+    };
+    let out_2p = run_two_pass_str(&vcf, &cfg);
+    let out_st = run_streaming_str(&vcf, &cfg);
+    assert_eq!(out_2p, out_st);
+    assert!(!out_2p.contains("##INFO=<ID=AT"));
+    assert!(out_2p.contains("##INFO=<ID=LV"));
+    let data: Vec<&str> = out_2p.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(data[0].split('\t').nth(7).unwrap(), "LV=0");
+    assert_eq!(data[1].split('\t').nth(7).unwrap(), "LV=0");
+    assert_eq!(data[2].split('\t').nth(7).unwrap(), ".");
+}
+
+#[test]
+fn filter_ac0_and_trim_unused_alleles_remap_gt_and_avoid_phantom_pop() {
+    let hdr = "\
+##fileformat=VCFv4.2
+##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count\">
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele freq\">
+##INFO=<ID=AT,Number=R,Type=String,Description=\"Traversal\">
+##INFO=<ID=LV,Number=1,Type=Integer,Description=\"Level\">
+##INFO=<ID=PS,Number=1,Type=String,Description=\"Parent\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
+";
+    let mut vcf = String::from(hdr);
+    // All AC=0 -> dropped cleanly
+    vcf.push_str("chr1\t10\tall_zero\tA\tC,G\t60\tPASS\tAC=0,0;AF=0,0;AT=>1,>2,>3;LV=0\tGT\t0|0\t.|.\n");
+    // Partial AC=0 where unused ALT #1 is huge (200bp) -> trimmed to called ALT #2 (C), NOT popped under -a 50!
+    let huge = "T".repeat(200);
+    vcf.push_str(&format!(
+        "chr1\t20\tphantom\tA\t{huge},C\t60\tPASS\tAC=0,2;AF=0,1;AT=>r,>huge,>c;LV=0\tGT:GQ\t0|2:99\t2/.:50\n"
+    ));
+    // Child of phantom -> must stay dropped since phantom was kept!
+    vcf.push_str("chr1\t25\tphantom_child\tA\tG\t60\tPASS\tAC=1;AF=0.5;AT=>a,>b;LV=1;PS=phantom\tGT\t0|1\t0|0\n");
+    // Popped oversized parent whose AC=0 child must stay dropped (not re-promoted in Pass 2)!
+    vcf.push_str(&format!("chr1\t50\tbig_pop\t{}\tC\t60\tPASS\tAC=1;AF=0.5;AT=>r,>c;LV=0\tGT\t0|1\t0|0\n", "A".repeat(80)));
+    vcf.push_str("chr1\t55\tdead_child_in_pop\tA\tG\t60\tPASS\tAC=0;AF=0;AT=>a,>b;LV=1;PS=big_pop\tGT\t0|0\t.|.\n");
+
+    let cfg = FilterConfig {
+        max_level: 0,
+        max_allele_length: 50,
+        filter_ac0: true,
+        trim_unused_alleles: true,
+        ..Default::default()
+    };
+    let out_2p = run_two_pass_str(&vcf, &cfg);
+    let out_st = run_streaming_str(&vcf, &cfg);
+    assert_eq!(out_2p, out_st);
+    assert_eq!(data_ids(&out_2p), vec!["phantom"]);
+    let row: Vec<&str> = out_2p
+        .lines()
+        .find(|l| !l.starts_with('#'))
+        .unwrap()
+        .split('\t')
+        .collect();
+    assert_eq!(row[4], "C");
+    assert_eq!(row[7], "AC=2;AF=1;AT=>r,>c;LV=0");
+    assert_eq!(row[9], "0|1:99");
+    assert_eq!(row[10], "1/.:50");
+}
+
+#[test]
+fn recursive_keep_childless_ignores_ac0_dropped_children() {
+    let mut vcf = String::from(VCF_HEADER);
+    // Oversized parent whose ONLY child has AC=0 (dropped) -> parent has no surviving descendants -> keep parent!
+    vcf.push_str(&make_record("chr1", 100, "parent_kept", &"A".repeat(100), "C", "AC=1;LV=0"));
+    vcf.push_str(&make_record("chr1", 110, "dead_child", "A", "G", "AC=0;LV=1;PS=parent_kept"));
+    // Oversized parent with surviving child -> popped, child kept!
+    vcf.push_str(&make_record("chr1", 300, "parent_popped", &"A".repeat(100), "C", "AC=1;LV=0"));
+    vcf.push_str(&make_record("chr1", 310, "live_child", "A", "G", "AC=1;LV=1;PS=parent_popped"));
+
+    let cfg = FilterConfig {
+        max_level: 0,
+        max_ref_length: 20,
+        keep_childless: true,
+        filter_ac0: true,
+        ..Default::default()
+    };
+    let out = run_two_pass_str(&vcf, &cfg);
+    assert_eq!(data_ids(&out), vec!["parent_kept", "live_child"]);
+}
+
+#[test]
+fn popped_bed_and_bgzip_cli_roundtrip_and_stats() {
+    let bin = env!("CARGO_BIN_EXE_vcfbub");
+    let mut vcf = String::from(VCF_HEADER);
+    vcf.push_str(&make_record("chr1", 100, "big1", &"A".repeat(100), "C", "LV=0"));
+    vcf.push_str(&make_record("chr1", 110, "ch1", "A", "G", "LV=1;PS=big1"));
+    vcf.push_str(&make_record("chr1", 120, "ch2", "C", "T", "LV=1;PS=big1"));
+    vcf.push_str(&make_record("chr1", 500, "keep1", "A", "C", "LV=0"));
+
+    let in_path = temp_path("bgz_in.vcf");
+    let out_gz = temp_path("bgz_out.vcf.gz");
+    let bed_path = temp_path("popped.bed");
+    fs::write(&in_path, &vcf).unwrap();
+
+    // Auto-BGZF via .gz extension + -t 4 + --popped-bed + --stats
+    let res = Command::new(bin)
+        .args([
+            "-t",
+            "4",
+            "-l",
+            "0",
+            "-r",
+            "20",
+            "--popped-bed",
+            bed_path.to_str().unwrap(),
+            "--stats",
+            "-i",
+            in_path.to_str().unwrap(),
+            "-o",
+            out_gz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let stderr = String::from_utf8(res.stderr).unwrap();
+    assert!(stderr.contains("[vcfbub::stats]"));
+    assert!(stderr.contains("[vcfbub::stats::json]"));
+
+    let bed = fs::read_to_string(&bed_path).unwrap();
+    assert!(bed.contains("chr1\t99\t199\tbig1\t0\tref\t2"));
+
+    // Read generated BGZF back through InputReader::from_path(..., 4)
+    let mut reader = InputReader::from_path(&out_gz, 4).unwrap();
+    assert!(matches!(reader, InputReader::Bgzf { .. }));
+    let mut decompressed = Vec::new();
+    reader
+        .for_each_chunk(|c| {
+            decompressed.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+    let txt = String::from_utf8(decompressed).unwrap();
+    assert_eq!(data_ids(&txt), vec!["ch1", "ch2", "keep1"]);
+
+    let _ = fs::remove_file(&in_path);
+    let _ = fs::remove_file(&out_gz);
+    let _ = fs::remove_file(&bed_path);
+}
