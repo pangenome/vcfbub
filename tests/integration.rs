@@ -430,7 +430,29 @@ fn refuses_output_file_that_is_the_input_file() {
     assert!(!res.status.success());
     assert!(String::from_utf8(res.stderr).unwrap().contains("output file is the input file"));
     assert_eq!(fs::read_to_string(&path).unwrap(), VCF_HEADER);
+
+    // A hard link to the input is the input too.
+    let link = temp_path("same_link.vcf");
+    fs::hard_link(&path, &link).unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", link.to_str().unwrap(), "-o", p])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), VCF_HEADER);
+    let _ = fs::remove_file(&link);
     let _ = fs::remove_file(&path);
+
+    // A missing input fails before -o creates the output file.
+    let missing = temp_path("missing.vcf");
+    let out = temp_path("never_created.vcf");
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", missing.to_str().unwrap(), "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("cannot open input"));
+    assert!(!out.exists());
 }
 
 /// Cases where vcfbub 0.1.2 (rust-htslib) was checked by hand: an empty `LV=` is kept,

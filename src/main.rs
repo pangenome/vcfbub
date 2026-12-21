@@ -1,6 +1,6 @@
-use std::fs::File;
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Parser;
@@ -57,6 +57,18 @@ struct Cli {
     debug: bool,
 }
 
+/// Whether two paths name the same file, hard links included.
+#[cfg(unix)]
+fn same_file(_: &Path, a: &Metadata, _: &Path, b: &Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, _: &Metadata, b: &Path, _: &Metadata) -> io::Result<bool> {
+    Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
+}
+
 fn run() -> io::Result<()> {
     let cli = Cli::parse();
     let threads = cli.threads.max(1);
@@ -78,15 +90,24 @@ fn run() -> io::Result<()> {
             "no input VCF given (use -i FILE, a positional FILE, or pipe it to stdin)",
         ));
     }
-    if let (Some(out), Some(inp)) = (cli.output.as_deref(), input_path.as_deref())
-        && !is_stdin
-        && out.exists()
-        && std::fs::canonicalize(out)? == std::fs::canonicalize(inp)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "output file is the input file",
-        ));
+    // Check the input before -o creates (and truncates) the output file.
+    if let Some(inp) = input_path.as_deref().filter(|_| !is_stdin) {
+        let in_meta = fs::metadata(inp).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot open input {}: {e}", inp.display()))
+        })?;
+        if let Some(out) = cli.output.as_deref() {
+            match fs::metadata(out) {
+                Ok(out_meta) if same_file(inp, &in_meta, out, &out_meta)? => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "output file is the input file",
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     let stdout_handle;
