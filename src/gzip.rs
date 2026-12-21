@@ -12,6 +12,8 @@ use sirocco::inflate::Decoder;
 const BUF_LEN: usize = 256 * 1024;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const BGZF_BATCH_BLOCKS: usize = 16;
+/// The BGZF specification limits a block's uncompressed data to 64 KiB.
+const BGZF_MAX_BLOCK: usize = 65536;
 
 /// Parses the compressed block length (`BSIZE + 1`) from a BGZF member header.
 #[inline]
@@ -138,6 +140,12 @@ fn read_bgzf_block<R: BufRead>(r: &mut R, out: &mut Vec<u8>) -> io::Result<Optio
             .try_into()
             .unwrap(),
     ) as usize;
+    if isize > BGZF_MAX_BLOCK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BGZF block decompresses to more than 65536 bytes",
+        ));
+    }
     Ok(Some(isize))
 }
 

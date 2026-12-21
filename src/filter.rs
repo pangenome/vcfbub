@@ -51,19 +51,98 @@ fn for_each_line(
     })
 }
 
+const PASS_LINE: &[u8] = b"##FILTER=<ID=PASS,Description=\"All filters passed\">\n";
+
+/// Rewrites the meta-information lines the way htslib (vcfbub 0.1.2) wrote them:
+/// the standard PASS filter second, then the input lines without any PASS filter,
+/// without repeats of a structured line's key and ID, and without exact repeats.
+pub fn normalize_header(header: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len() + PASS_LINE.len());
+    let mut seen_id: FxHashSet<(&[u8], &[u8])> = FxHashSet::default();
+    let mut seen_line: FxHashSet<&[u8]> = FxHashSet::default();
+    let mut lines = header.split_inclusive(|&b| b == b'\n').peekable();
+    if let Some(first) = lines.next_if(|l| l.starts_with(b"##fileformat=")) {
+        out.extend_from_slice(first);
+    }
+    out.extend_from_slice(PASS_LINE);
+    for line in lines {
+        let Some(meta) = line.strip_prefix(b"##") else {
+            out.extend_from_slice(line);
+            continue;
+        };
+        let text = meta.trim_ascii_end();
+        let Some(eq) = memchr(b'=', text) else {
+            out.extend_from_slice(line);
+            continue;
+        };
+        let (key, value) = (&text[..eq], &text[eq + 1..]);
+        let keep = match value.strip_prefix(b"<").and_then(structured_id) {
+            Some(id) => !(key == b"FILTER" && id == b"PASS") && seen_id.insert((key, id)),
+            None if value.starts_with(b"<") => true,
+            None => seen_line.insert(text),
+        };
+        if keep {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+/// The `ID` of a structured meta line body such as `ID=LV,Number=1,...>`.
+fn structured_id(body: &[u8]) -> Option<&[u8]> {
+    let at = if body.starts_with(b"ID=") {
+        3
+    } else {
+        memchr::memmem::find(body, b",ID=")? + 4
+    };
+    let rest = &body[at..];
+    let end = rest
+        .iter()
+        .position(|&b| b == b',' || b == b'>')
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Streams the input to `keep` one data line at a time and writes the lines it keeps.
+/// Header lines are collected and written once, normalized like htslib, before the
+/// first data line. The last line gets a newline if the input lacks one.
 fn filter_lines_to<W: Write>(
     reader: &mut InputReader<'_>,
     writer: &mut W,
     scratch: &mut Vec<u8>,
     mut keep: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<()> {
+    let mut header: Option<Vec<u8>> = Some(Vec::new());
+    // Returns true if `line` is a data line for `keep`; header lines are consumed here.
+    let mut header_line = |line: &[u8], writer: &mut W| -> io::Result<bool> {
+        let Some(h) = header.as_mut() else {
+            return Ok(true);
+        };
+        if line.starts_with(b"##") {
+            h.extend_from_slice(line);
+            return Ok(false);
+        }
+        if h.is_empty() && line.starts_with(b"BCF") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BCF input is not supported; convert it with `bcftools view -Ov`",
+            ));
+        }
+        writer.write_all(&normalize_header(h))?;
+        header = None;
+        if line[0] == b'#' {
+            writer.write_all(line)?;
+            return Ok(false);
+        }
+        Ok(true)
+    };
     scratch.clear();
     reader.for_each_chunk(|chunk| {
         let mut start = 0;
         if !scratch.is_empty() {
             if let Some(nl) = memchr(b'\n', chunk) {
                 scratch.extend_from_slice(&chunk[..=nl]);
-                if keep(scratch)? {
+                if header_line(scratch, writer)? && keep(scratch)? {
                     writer.write_all(scratch)?;
                 }
                 scratch.clear();
@@ -77,7 +156,9 @@ fn filter_lines_to<W: Write>(
         let mut run_start: Option<usize> = None;
         for nl in memchr_iter(b'\n', &chunk[base..]) {
             let abs_nl = base + nl;
-            if keep(&chunk[start..=abs_nl])? {
+            let line = &chunk[start..=abs_nl];
+            // Header lines come before any run of kept data lines, so none is pending here.
+            if header_line(line, writer)? && keep(line)? {
                 if run_start.is_none() {
                     run_start = Some(start);
                 }
@@ -94,8 +175,14 @@ fn filter_lines_to<W: Write>(
         }
         Ok(())
     })?;
-    if !scratch.is_empty() && keep(scratch)? {
+    if !scratch.is_empty() && header_line(scratch, writer)? && keep(scratch)? {
         writer.write_all(scratch)?;
+        if !scratch.ends_with(b"\n") {
+            writer.write_all(b"\n")?;
+        }
+    }
+    if let Some(h) = header.take().filter(|h| !h.is_empty()) {
+        writer.write_all(&normalize_header(&h))?;
     }
     scratch.clear();
     Ok(())

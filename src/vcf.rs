@@ -90,6 +90,10 @@ pub fn parse_lv(info: &[u8]) -> io::Result<i32> {
                 Some(c) => &val[..c],
                 None => val,
             };
+            // htslib reads a missing LV ('.') as i32::MIN, which passes every -l.
+            if first == b"." {
+                return Ok(i32::MIN);
+            }
             return parse_ascii(first).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid LV integer in VCF")
             });
@@ -110,7 +114,8 @@ pub fn parse_ps(info: &[u8]) -> Option<&[u8]> {
                 Some(c) => &val[..c],
                 None => val,
             };
-            return (!first.is_empty() && first != b".").then_some(first);
+            // Like htslib, a '.' PS is looked up as the ID "." (vcfbub 0.1.2).
+            return (!first.is_empty()).then_some(first);
         }
     }
     None

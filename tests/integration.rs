@@ -64,19 +64,31 @@ fn data_ids(vcf_out: &str) -> Vec<&str> {
         .collect()
 }
 
+/// BGZF-compresses `raw` in blocks of at most 65280 input bytes, as bgzip does.
 fn make_bgzf_block(raw: &[u8]) -> Vec<u8> {
-    let gz = sirocco::compress(Format::Gzip, Level::DEFAULT, raw);
-    let total_len = gz.len() + 8;
-    let bsize = u16::try_from(total_len - 1).unwrap();
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&gz[..10]);
-    out[3] = 0x04;
-    out.extend_from_slice(&6u16.to_le_bytes());
-    out.extend_from_slice(b"BC");
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&bsize.to_le_bytes());
-    out.extend_from_slice(&gz[10..]);
+    let mut out = Vec::new();
+    for part in raw.chunks(65280) {
+        let gz = sirocco::compress(Format::Gzip, Level::DEFAULT, part);
+        let bsize = u16::try_from(gz.len() + 8 - 1).unwrap();
+        let block_start = out.len();
+        out.extend_from_slice(&gz[..10]);
+        out[block_start + 3] = 0x04;
+        out.extend_from_slice(&6u16.to_le_bytes());
+        out.extend_from_slice(b"BC");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&bsize.to_le_bytes());
+        out.extend_from_slice(&gz[10..]);
+    }
     out
+}
+
+/// `VCF_HEADER` as htslib (vcfbub 0.1.2) writes it: with the PASS filter second.
+fn expected_header() -> String {
+    VCF_HEADER.replacen(
+        "\n",
+        "\n##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+        1,
+    )
 }
 
 #[test]
@@ -93,7 +105,7 @@ fn compatible_ref_and_allele_length_filtering() {
         ..Default::default()
     };
     let out_r = run_two_pass_str(&vcf, &cfg_r);
-    assert!(out_r.starts_with(VCF_HEADER));
+    assert!(out_r.starts_with(&expected_header()));
     assert_eq!(data_ids(&out_r), vec!["child_ref", "long_alt", "small"]);
     assert_eq!(run_streaming_str(&vcf, &cfg_r), out_r);
 
@@ -283,7 +295,7 @@ fn cli_supports_positional_stdin_output_streaming_threads_and_exact_compat_outpu
     assert!(res.status.success());
     let file_out = fs::read_to_string(&out_path).unwrap();
     assert!(!file_out.contains("##vcfbub_command="));
-    assert!(file_out.starts_with(VCF_HEADER));
+    assert!(file_out.starts_with(&expected_header()));
     assert_eq!(data_ids(&file_out), vec!["small_child"]);
     assert_eq!(String::from_utf8(res.stderr).unwrap().trim(), "popped big 99");
 
@@ -301,4 +313,71 @@ fn cli_supports_positional_stdin_output_streaming_threads_and_exact_compat_outpu
 
     let _ = fs::remove_file(&in_path);
     let _ = fs::remove_file(&out_path);
+}
+
+/// Expected output recorded from vcfbub 0.1.2 (rust-htslib): htslib header rewriting,
+/// a '.' ID popped and its '.' PS child rescued, `LV=.` kept, final newline added.
+#[test]
+fn htslib_compatible_header_missing_values_and_final_newline() {
+    let input = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##foo=bar\n",
+        "##FILTER=<ID=PASS,Description=\"custom\">\n",
+        "##foo=baz\n",
+        "##foo=bar\n",
+        "##META=<Type=x,Number=1>\n",
+        "##META=<Type=x,Number=1>\n",
+        "##INFO=<ID=LV,Number=1,Type=Integer,Description=\"Level\">\n",
+        "##INFO=<ID=PS,Number=1,Type=String,Description=\"Parent\">\n",
+        "##INFO=<ID=LV,Number=1,Type=Integer,Description=\"dup\">\n",
+        "##contig=<ID=chr1>\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        "chr1\t100\t.\tAAAAAAAAAAAAAAAAAAAA\tC\t60\t.\tLV=0\tGT\t0|1\n",
+        "chr1\t101\tdot_parent\tA\tG\t60\t.\tLV=1;PS=.\tGT\t0|1\n",
+        "chr1\t102\tmissing_lv\tA\tG\t60\t.\tLV=.\tGT\t0|1\n",
+        "chr1\t103\tdeep\tA\tG\t60\t.\tLV=2;PS=x\tGT\t0|1\n",
+        "chr1\t104\tlast\tA\tG\t60\t.\tLV=0\tGT\t0|1",
+    );
+    let expected = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+        "##foo=bar\n",
+        "##foo=baz\n",
+        "##META=<Type=x,Number=1>\n",
+        "##META=<Type=x,Number=1>\n",
+        "##INFO=<ID=LV,Number=1,Type=Integer,Description=\"Level\">\n",
+        "##INFO=<ID=PS,Number=1,Type=String,Description=\"Parent\">\n",
+        "##contig=<ID=chr1>\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        "chr1\t101\tdot_parent\tA\tG\t60\t.\tLV=1;PS=.\tGT\t0|1\n",
+        "chr1\t102\tmissing_lv\tA\tG\t60\t.\tLV=.\tGT\t0|1\n",
+        "chr1\t104\tlast\tA\tG\t60\t.\tLV=0\tGT\t0|1\n",
+    );
+    let cfg = FilterConfig {
+        max_level: 0,
+        max_ref_length: 10,
+        ..Default::default()
+    };
+    assert_eq!(run_two_pass_str(input, &cfg), expected);
+}
+
+#[test]
+fn rejects_bcf_and_oversized_bgzf_blocks() {
+    let cfg = FilterConfig::default();
+    let bcf_path = temp_path("in.bcf");
+    fs::write(&bcf_path, make_bgzf_block(b"BCF\x02\x02\x00\x00")).unwrap();
+    let err = run_two_pass(&bcf_path, &mut Vec::new(), &cfg).unwrap_err();
+    assert!(err.to_string().contains("BCF input is not supported"));
+    let _ = fs::remove_file(&bcf_path);
+
+    let mut block = make_bgzf_block(VCF_HEADER.as_bytes());
+    let n = block.len();
+    block[n - 4..].copy_from_slice(&70000u32.to_le_bytes());
+    let big_path = temp_path("big_isize.vcf.gz");
+    fs::write(&big_path, block).unwrap();
+    let err = run_two_pass(&big_path, &mut Vec::new(), &cfg).unwrap_err();
+    assert!(err.to_string().contains("more than 65536"));
+    let _ = fs::remove_file(&big_path);
 }
