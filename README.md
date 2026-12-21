@@ -2,7 +2,7 @@
 
 [![install with bioconda](https://img.shields.io/badge/install%20with-bioconda-brightgreen.svg?style=flat)](https://anaconda.org/bioconda/vcfbub)
 
-popping bubbles in vg deconstruct VCFs
+popping bubbles in `vg deconstruct` VCFs
 
 ## overview
 
@@ -19,10 +19,25 @@ This exposed snarl tree information can be used to filter the VCF to obtain a se
 These occur around complex large SVs, such as multi-Mbp inversions and segmental duplications.
 We often need to remove these, as they provide little information for many downstream applications, such as haplotype panels or other imputation references.
 
+## input, output, and execution modes
+
+`vcfbub` transparently reads plain `.vcf` and gzip/BGZF-compressed `.vcf.gz` inputs (from file or stdin):
+
+- **Default (two-pass file mode)**: handles arbitrary record ordering (including sorted VCFs where same-`POS` ties reorder children before parents).
+- **`--streaming` / stdin**: single-pass mode with no second pass over the input. Assumes parent snarls precede their children in the file (the default unsorted output order of `vg deconstruct`), and is enabled automatically when reading from stdin (`-` or omitted input).
+- **`-t, --threads <N>`** (default `1`): parallelizes BGZF block decompression across `N` worker threads (automatically falling back to single-threaded streaming on plain or non-BGZF gzip inputs). Output remains uncompressed VCF for direct piping to `bgzip` or `bcftools`.
+
 ## usage
 
 This removes all non-top-level variant sites (`-l 0`) unless they are inside of variants with reference length > 10kb (`-r 10000`):
 
 ```
-vcfbub -l 0 -r 10000 var.vcf >filt.vcf
+vcfbub -l 0 -r 10000 var.vcf > filt.vcf
+```
+
+Read compressed `.vcf.gz` with `-i` or positional path, use 8 threads, or stream directly from stdin:
+
+```
+vcfbub -l 0 -r 10000 -t 8 -i var.vcf.gz -o filt.vcf
+vg deconstruct ... | vcfbub -l 0 -r 100000 > filt.vcf
 ```

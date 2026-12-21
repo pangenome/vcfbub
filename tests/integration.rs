@@ -1,19 +1,21 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sirocco::Format;
 use sirocco::deflate::Level;
 
-use vcfbub::filter::{FilterConfig, run_two_pass};
+use vcfbub::filter::{FilterConfig, run_streaming, run_two_pass};
+use vcfbub::gzip::InputReader;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_path(name: &str) -> PathBuf {
     let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut p = std::env::temp_dir();
-    p.push(format!("vcfbub_pr1_{}_{}_{}", std::process::id(), id, name));
+    p.push(format!("vcfbub_pr2_{}_{}_{}", std::process::id(), id, name));
     p
 }
 
@@ -40,6 +42,16 @@ fn run_two_pass_str(vcf: &str, config: &FilterConfig) -> String {
     fs::write(&path, vcf).unwrap();
     let mut out = Vec::new();
     run_two_pass(&path, &mut out, config).unwrap();
+    let _ = fs::remove_file(&path);
+    String::from_utf8(out).unwrap()
+}
+
+fn run_streaming_str(vcf: &str, config: &FilterConfig) -> String {
+    let path = temp_path("stream.vcf");
+    fs::write(&path, vcf).unwrap();
+    let mut reader = InputReader::from_path(&path, config.threads).unwrap();
+    let mut out = Vec::new();
+    run_streaming(&mut reader, &mut out, config).unwrap();
     let _ = fs::remove_file(&path);
     String::from_utf8(out).unwrap()
 }
@@ -87,28 +99,24 @@ fn compatible_ref_and_allele_length_filtering() {
     vcf.push_str(&make_record("chr1", 200, "long_alt", "A", &"C".repeat(50), "LV=0"));
     vcf.push_str(&make_record("chr1", 300, "small", &"A".repeat(10), "C", "LV=0"));
 
-    // -r 10 pops only long_ref (skipping ALT scan) and promotes child_ref
-    let out_r = run_two_pass_str(
-        &vcf,
-        &FilterConfig {
-            max_level: 0,
-            max_ref_length: 10,
-            ..Default::default()
-        },
-    );
+    let cfg_r = FilterConfig {
+        max_level: 0,
+        max_ref_length: 10,
+        ..Default::default()
+    };
+    let out_r = run_two_pass_str(&vcf, &cfg_r);
     assert!(out_r.starts_with(&expected_header()));
     assert_eq!(data_ids(&out_r), vec!["child_ref", "long_alt", "small"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg_r), out_r);
 
-    // -a 10 pops both long_ref and long_alt
-    let out_a = run_two_pass_str(
-        &vcf,
-        &FilterConfig {
-            max_level: 0,
-            max_allele_length: 10,
-            ..Default::default()
-        },
-    );
+    let cfg_a = FilterConfig {
+        max_level: 0,
+        max_allele_length: 10,
+        ..Default::default()
+    };
+    let out_a = run_two_pass_str(&vcf, &cfg_a);
     assert_eq!(data_ids(&out_a), vec!["child_ref", "small"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg_a), out_a);
 }
 
 #[test]
@@ -132,7 +140,7 @@ fn cascading_pops_and_out_of_order_records() {
 }
 
 #[test]
-fn multi_member_gzip_and_bgzf_blocks() {
+fn multi_member_gzip_and_parallel_bgzf_match_two_pass_and_streaming() {
     let mut vcf = String::from(VCF_HEADER);
     for i in 0..400u64 {
         let pos = (i + 1) * 10;
@@ -146,12 +154,15 @@ fn multi_member_gzip_and_bgzf_blocks() {
         }
     }
 
-    let cfg = FilterConfig {
+    let cfg1 = FilterConfig {
         max_level: 0,
         max_ref_length: 100,
+        threads: 1,
         ..Default::default()
     };
-    let expected = run_two_pass_str(&vcf, &cfg);
+    let cfg4 = FilterConfig { threads: 4, ..cfg1 };
+    let expected = run_two_pass_str(&vcf, &cfg1);
+    assert_eq!(run_streaming_str(&vcf, &cfg1), expected);
 
     // Multi-member plain gzip + empty EOF block
     let bytes = vcf.as_bytes();
@@ -163,11 +174,11 @@ fn multi_member_gzip_and_bgzf_blocks() {
     let gz_path = temp_path("multi.vcf.gz");
     fs::write(&gz_path, &gz).unwrap();
     let mut out_gz = Vec::new();
-    run_two_pass(&gz_path, &mut out_gz, &cfg).unwrap();
+    run_two_pass(&gz_path, &mut out_gz, &cfg4).unwrap();
     assert_eq!(String::from_utf8(out_gz).unwrap(), expected);
     let _ = fs::remove_file(&gz_path);
 
-    // BGZF blocks + mid-stream empty block + EOF block
+    // BGZF blocks + mid-stream empty block + EOF block with 1 and 4 threads
     let mut bgzf = Vec::new();
     for (idx, chunk) in bytes.chunks(1500).enumerate() {
         bgzf.extend_from_slice(&make_bgzf_block(chunk));
@@ -178,15 +189,23 @@ fn multi_member_gzip_and_bgzf_blocks() {
     bgzf.extend_from_slice(&make_bgzf_block(b""));
     let bgzf_path = temp_path("bgzf.vcf.gz");
     fs::write(&bgzf_path, &bgzf).unwrap();
-    let mut out_bgzf = Vec::new();
-    run_two_pass(&bgzf_path, &mut out_bgzf, &cfg).unwrap();
-    assert_eq!(String::from_utf8(out_bgzf).unwrap(), expected);
+
+    for cfg in [&cfg1, &cfg4] {
+        let mut out_2p = Vec::new();
+        run_two_pass(&bgzf_path, &mut out_2p, cfg).unwrap();
+        assert_eq!(String::from_utf8(out_2p).unwrap(), expected);
+
+        let mut reader = InputReader::from_path(&bgzf_path, cfg.threads).unwrap();
+        let mut out_st = Vec::new();
+        run_streaming(&mut reader, &mut out_st, cfg).unwrap();
+        assert_eq!(String::from_utf8(out_st).unwrap(), expected);
+    }
+
     let _ = fs::remove_file(&bgzf_path);
 }
 
 #[test]
 fn large_buffer_boundary_monster_line_and_no_trailing_newline() {
-    // >9 MiB line exercises both >256 KiB boundary and linear >8 MiB scratch cap/shrink.
     let mut vcf = String::from(VCF_HEADER);
     let huge_at = format!("LV=0;AT={}", ">1>2".repeat(2_300_000));
     vcf.push_str(&make_record("chr1", 100, "monster", &"A".repeat(200), "C", &huge_at));
@@ -195,57 +214,22 @@ fn large_buffer_boundary_monster_line_and_no_trailing_newline() {
     let cfg = FilterConfig {
         max_level: 0,
         max_ref_length: 100,
+        threads: 4,
         ..Default::default()
     };
     assert_eq!(data_ids(&run_two_pass_str(&vcf, &cfg)), vec!["child_no_nl"]);
-
-    let bgzf = make_bgzf_block(vcf.as_bytes());
-    let bgzf_path = temp_path("monster.vcf.gz");
-    fs::write(&bgzf_path, &bgzf).unwrap();
-    let mut out = Vec::new();
-    run_two_pass(&bgzf_path, &mut out, &cfg).unwrap();
-    assert_eq!(data_ids(&String::from_utf8(out).unwrap()), vec!["child_no_nl"]);
-    let _ = fs::remove_file(&bgzf_path);
+    assert_eq!(data_ids(&run_streaming_str(&vcf, &cfg)), vec!["child_no_nl"]);
 }
 
 #[test]
-fn cli_preserves_exact_original_flags_headers_and_debug_pos() {
-    let bin = env!("CARGO_BIN_EXE_vcfbub");
-
-    let mut vcf = String::from(VCF_HEADER);
-    vcf.push_str(&make_record("chr1", 100, "big", &"A".repeat(100), "C", "LV=0"));
-    vcf.push_str(&make_record("chr1", 110, "small_child", "A", "G", "LV=1;PS=big"));
-
-    let in_path = temp_path("cli.vcf");
-    fs::write(&in_path, &vcf).unwrap();
-
-    // -i is required; -d prints 0-based POS (99); header has NO ##vcfbub_command line
-    let out = Command::new(bin)
-        .args(["-i", in_path.to_str().unwrap(), "-l", "0", "-r", "20", "-d"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!stdout.contains("##vcfbub_command="));
-    assert!(stdout.starts_with(&expected_header()));
-    assert_eq!(data_ids(&stdout), vec!["small_child"]);
-    assert_eq!(stderr.trim(), "popped big 99");
-
-    // Positional file without -i is rejected (strict CLI compatibility)
-    let bad = Command::new(bin).arg(in_path.to_str().unwrap()).output().unwrap();
-    assert!(!bad.status.success());
-
-    let _ = fs::remove_file(&in_path);
-}
-
-#[test]
-fn multi_chunk_bgzf_monster_line_with_alt_and_ref_filters() {
+fn multi_chunk_bgzf_monster_line_in_two_pass_and_streaming() {
     let mut vcf = String::from(VCF_HEADER);
     let huge_at = format!("LV=0;AT={}", ">1>2".repeat(1_400_000));
-    vcf.push_str(&make_record("chr1", 100, "huge_alt", "A", &"C".repeat(500), &huge_at));
-    vcf.push_str(&make_record("chr1", 110, "child_alt", "A", "G", "LV=1;PS=huge_alt"));
+    vcf.push_str(&make_record("chr1", 100, "monster", &"A".repeat(200), "C", &huge_at));
+    vcf.push_str(&make_record("chr1", 110, "child", "A", "G", "LV=1;PS=monster"));
     vcf.push_str(&make_record("chr1", 200, "huge_kept", "A", "G", &huge_at));
+    vcf.push_str(&make_record("chr1", 300, "huge_alt", "A", &"C".repeat(500), &huge_at));
+    vcf.push_str(&make_record("chr1", 310, "child_alt", "A", "G", "LV=1;PS=huge_alt"));
 
     let mut bgzf = Vec::new();
     for chunk in vcf.as_bytes().chunks(60_000) {
@@ -255,33 +239,80 @@ fn multi_chunk_bgzf_monster_line_with_alt_and_ref_filters() {
     let bgzf_path = temp_path("multi_chunk.vcf.gz");
     fs::write(&bgzf_path, &bgzf).unwrap();
 
-    // -r 100 keeps huge_alt & huge_kept, drops child_alt
-    let cfg_r = FilterConfig {
-        max_level: 0,
-        max_ref_length: 100,
-        ..Default::default()
-    };
-    let mut out_r = Vec::new();
-    run_two_pass(&bgzf_path, &mut out_r, &cfg_r).unwrap();
-    assert_eq!(
-        data_ids(&String::from_utf8(out_r).unwrap()),
-        vec!["huge_alt", "huge_kept"]
-    );
+    for (max_ref, max_allele, expected) in [
+        (100, usize::MAX, vec!["child", "huge_kept", "huge_alt"]),
+        (usize::MAX, 100, vec!["child", "huge_kept", "child_alt"]),
+    ] {
+        let cfg = FilterConfig {
+            max_level: 0,
+            max_ref_length: max_ref,
+            max_allele_length: max_allele,
+            threads: 4,
+            ..Default::default()
+        };
+        let mut out_2p = Vec::new();
+        run_two_pass(&bgzf_path, &mut out_2p, &cfg).unwrap();
+        let out_2p_str = String::from_utf8(out_2p).unwrap();
+        assert_eq!(data_ids(&out_2p_str), expected);
 
-    // -a 100 pops huge_alt (across multi-chunk ALT/INFO), promotes child_alt, keeps huge_kept
-    let cfg_a = FilterConfig {
-        max_level: 0,
-        max_allele_length: 100,
-        ..Default::default()
-    };
-    let mut out_a = Vec::new();
-    run_two_pass(&bgzf_path, &mut out_a, &cfg_a).unwrap();
-    assert_eq!(
-        data_ids(&String::from_utf8(out_a).unwrap()),
-        vec!["child_alt", "huge_kept"]
-    );
+        let mut reader = InputReader::from_path(&bgzf_path, cfg.threads).unwrap();
+        let mut out_st = Vec::new();
+        run_streaming(&mut reader, &mut out_st, &cfg).unwrap();
+        assert_eq!(String::from_utf8(out_st).unwrap(), out_2p_str);
+    }
 
     let _ = fs::remove_file(&bgzf_path);
+}
+
+#[test]
+fn cli_supports_positional_stdin_output_streaming_threads_and_exact_compat_output() {
+    let bin = env!("CARGO_BIN_EXE_vcfbub");
+
+    let mut vcf = String::from(VCF_HEADER);
+    vcf.push_str(&make_record("chr1", 100, "big", &"A".repeat(100), "C", "LV=0"));
+    vcf.push_str(&make_record("chr1", 110, "small_child", "A", "G", "LV=1;PS=big"));
+
+    let in_path = temp_path("cli.vcf");
+    let out_path = temp_path("cli_out.vcf");
+    fs::write(&in_path, &vcf).unwrap();
+
+    // Positional path + -o + -t 2 + -d keeps exact 0-based debug POS and no ##vcfbub_command
+    let res = Command::new(bin)
+        .args([
+            in_path.to_str().unwrap(),
+            "-l",
+            "0",
+            "-r",
+            "20",
+            "-t",
+            "2",
+            "-d",
+            "-o",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let file_out = fs::read_to_string(&out_path).unwrap();
+    assert!(!file_out.contains("##vcfbub_command="));
+    assert!(file_out.starts_with(&expected_header()));
+    assert_eq!(data_ids(&file_out), vec!["small_child"]);
+    assert_eq!(String::from_utf8(res.stderr).unwrap().trim(), "popped big 99");
+
+    // Stdin (omitted path) with --streaming matches identically
+    let mut child = Command::new(bin)
+        .args(["-l", "0", "-r", "20", "--streaming"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(vcf.as_bytes()).unwrap();
+    let stdin_res = child.wait_with_output().unwrap();
+    assert!(stdin_res.status.success());
+    assert_eq!(String::from_utf8(stdin_res.stdout).unwrap(), file_out);
+
+    let _ = fs::remove_file(&in_path);
+    let _ = fs::remove_file(&out_path);
 }
 
 /// Expected output recorded from vcfbub 0.1.2 (rust-htslib): htslib header rewriting,
@@ -349,6 +380,79 @@ fn rejects_bcf_and_oversized_bgzf_blocks() {
     let err = run_two_pass(&big_path, &mut Vec::new(), &cfg).unwrap_err();
     assert!(err.to_string().contains("more than 65536"));
     let _ = fs::remove_file(&big_path);
+}
+
+#[test]
+fn streaming_matches_two_pass_on_repeated_ids_and_warns_on_late_parents() {
+    let cfg = FilterConfig {
+        max_level: 0,
+        max_ref_length: 10,
+        ..Default::default()
+    };
+    // The same snarl ID twice: once popped, once a child of a popped snarl.
+    let mut vcf = String::from(VCF_HEADER);
+    vcf.push_str(&make_record("chr1", 100, "P", &"A".repeat(20), "C", "LV=0"));
+    vcf.push_str(&make_record("chr1", 150, "DUP", &"A".repeat(20), "C", "LV=1;PS=Q"));
+    vcf.push_str(&make_record("chr1", 300, "DUP", "A", "G", "LV=1;PS=P"));
+    vcf.push_str(&make_record("chr1", 400, "C2", "A", "G", "LV=1;PS=P"));
+    let two_pass = run_two_pass_str(&vcf, &cfg);
+    assert_eq!(data_ids(&two_pass), vec!["C2"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg), two_pass);
+
+    // A child before its popped parent: streaming drops it and says so on stderr.
+    let mut late = String::from(VCF_HEADER);
+    late.push_str(&make_record("chr1", 100, "child", "A", "G", "LV=1;PS=parent"));
+    late.push_str(&make_record("chr1", 100, "parent", &"A".repeat(20), "C", "LV=0"));
+    assert_eq!(data_ids(&run_two_pass_str(&late, &cfg)), vec!["child"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-l", "0", "-r", "10"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(late.as_bytes()).unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(res.status.success());
+    assert!(data_ids(&String::from_utf8(res.stdout).unwrap()).is_empty());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("1 popped snarl IDs came after"));
+}
+
+#[test]
+fn refuses_output_file_that_is_the_input_file() {
+    let path = temp_path("same.vcf");
+    fs::write(&path, VCF_HEADER).unwrap();
+    let p = path.to_str().unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", p, "-o", p])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("output file is the input file"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), VCF_HEADER);
+
+    // A hard link to the input is the input too.
+    let link = temp_path("same_link.vcf");
+    fs::hard_link(&path, &link).unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", link.to_str().unwrap(), "-o", p])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), VCF_HEADER);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(&path);
+
+    // A missing input fails before -o creates the output file.
+    let missing = temp_path("missing.vcf");
+    let out = temp_path("never_created.vcf");
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", missing.to_str().unwrap(), "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("cannot open input"));
+    assert!(!out.exists());
 }
 
 /// Cases where vcfbub 0.1.2 (rust-htslib) was checked by hand: an empty `LV=` is kept,
