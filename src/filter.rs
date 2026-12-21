@@ -77,13 +77,17 @@ pub fn normalize_header(header: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `ID` of a structured meta line body such as `ID=LV,Number=1,...>`.
+/// The `ID` of a structured meta line body such as `ID=LV,Number=1,...>`,
+/// skipping `,ID=` inside quoted values.
 fn structured_id(body: &[u8]) -> Option<&[u8]> {
-    let at = if body.starts_with(b"ID=") {
-        3
-    } else {
-        memchr::memmem::find(body, b",ID=")? + 4
-    };
+    let mut quoted = false;
+    let at = (0..body.len()).find(|&i| {
+        let found = !quoted && (i == 0 || body[i - 1] == b',') && body[i..].starts_with(b"ID=");
+        if body[i] == b'"' {
+            quoted = !quoted;
+        }
+        found
+    })? + 3;
     let rest = &body[at..];
     let end = rest
         .iter()
@@ -164,11 +168,12 @@ fn filter_lines_to<W: Write>(
         }
         Ok(())
     })?;
+    // Like htslib, end the last line (data or header) with a newline.
+    if !scratch.is_empty() && !scratch.ends_with(b"\n") {
+        scratch.push(b'\n');
+    }
     if !scratch.is_empty() && header_line(scratch, writer)? && keep(scratch)? {
         writer.write_all(scratch)?;
-        if !scratch.ends_with(b"\n") {
-            writer.write_all(b"\n")?;
-        }
     }
     if let Some(h) = header.take().filter(|h| !h.is_empty()) {
         writer.write_all(&normalize_header(&h))?;

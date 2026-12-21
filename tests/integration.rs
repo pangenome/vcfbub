@@ -350,3 +350,25 @@ fn rejects_bcf_and_oversized_bgzf_blocks() {
     assert!(err.to_string().contains("more than 65536"));
     let _ = fs::remove_file(&big_path);
 }
+
+/// Cases where vcfbub 0.1.2 (rust-htslib) was checked by hand: an empty `LV=` is kept,
+/// a `,ID=` inside a quoted value is not an ID, and a header-only file gets a final newline.
+#[test]
+fn htslib_compatible_empty_lv_quoted_id_and_header_only_newline() {
+    let cfg = FilterConfig {
+        max_level: 0,
+        ..Default::default()
+    };
+    let mut vcf = String::from(VCF_HEADER);
+    vcf.push_str(&make_record("chr1", 100, "empty_lv", "A", "G", "LV="));
+    vcf.push_str(&make_record("chr1", 110, "deep", "A", "G", "LV=1;PS=x"));
+    assert_eq!(data_ids(&run_two_pass_str(&vcf, &cfg)), vec!["empty_lv"]);
+
+    let quoted = "##INFO=<Description=\"has ,ID=LV, inside\",ID=CC,Number=1,Type=String>\n";
+    let vcf = VCF_HEADER.replacen("#CHROM", &format!("{quoted}#CHROM"), 1);
+    let out = run_two_pass_str(&vcf, &cfg);
+    assert_eq!(out, expected_header().replacen("#CHROM", &format!("{quoted}#CHROM"), 1));
+
+    let header_only = VCF_HEADER.trim_end_matches('\n');
+    assert_eq!(run_two_pass_str(header_only, &cfg), expected_header());
+}
