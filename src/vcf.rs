@@ -90,8 +90,8 @@ pub fn parse_lv(info: &[u8]) -> io::Result<i32> {
                 Some(c) => &val[..c],
                 None => val,
             };
-            // htslib reads a missing LV ('.') as i32::MIN, which passes every -l.
-            if first == b"." {
+            // htslib reads a missing LV ('.' or empty) as i32::MIN, which passes every -l.
+            if first.is_empty() || first == b"." {
                 return Ok(i32::MIN);
             }
             return parse_ascii(first).ok_or_else(|| {
