@@ -308,8 +308,10 @@ fn for_each_bgzf_chunk_parallel<R: BufRead + Send>(
                     let _ = tx_err.send((usize::MAX, Err(e)));
                     break;
                 }
+                // Read ahead without the lock, so workers and the writer are not blocked on I/O.
+                drop(st);
                 if eof || matches!(reader.fill_buf(), Ok([])) {
-                    pool_ref.close_locked(&mut st);
+                    pool_ref.close();
                     break;
                 }
             }

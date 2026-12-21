@@ -1,8 +1,9 @@
+use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::path::Path;
 
 use memchr::{memchr, memchr_iter};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::gzip::InputReader;
 use crate::vcf::{compute_ref_and_max_allele, parse_lv, parse_ps, parse_vcf_fields};
@@ -256,6 +257,11 @@ pub fn run_streaming<W: Write>(
 ) -> io::Result<()> {
     let need_alt = config.max_allele_length != usize::MAX;
     let mut popped_bubbles: FxHashSet<Box<[u8]>> = FxHashSet::default();
+    // Hashes of the PS of records dropped by -l and of the IDs of rescued records:
+    // if one of these IDs is popped later, the two-pass mode would decide differently.
+    let mut dropped_parents: FxHashSet<u64> = FxHashSet::default();
+    let mut rescued_ids: FxHashSet<u64> = FxHashSet::default();
+    let mut late_pops = 0usize;
     let mut scratch = Vec::new();
 
     filter_lines_to(reader, writer, &mut scratch, |line| {
@@ -270,6 +276,10 @@ pub fn run_streaming<W: Write>(
             if config.debug {
                 log_popped(fields.id, fields.pos);
             }
+            let h = FxBuildHasher.hash_one(fields.id);
+            if dropped_parents.contains(&h) || rescued_ids.contains(&h) {
+                late_pops += 1;
+            }
             popped_bubbles.insert(Box::from(fields.id));
             return Ok(false);
         }
@@ -278,8 +288,26 @@ pub fn run_streaming<W: Write>(
         if level <= config.max_level {
             return Ok(true);
         }
-        Ok(parse_ps(fields.info).is_some_and(|ps| popped_bubbles.contains(ps)))
+        let Some(ps) = parse_ps(fields.info) else {
+            return Ok(false);
+        };
+        if !popped_bubbles.contains(ps) {
+            dropped_parents.insert(FxBuildHasher.hash_one(ps));
+            return Ok(false);
+        }
+        if popped_bubbles.contains(fields.id) {
+            return Ok(false);
+        }
+        rescued_ids.insert(FxBuildHasher.hash_one(fields.id));
+        Ok(true)
     })?;
 
+    if late_pops > 0 {
+        eprintln!(
+            "[vcfbub] warning: {late_pops} popped snarl IDs came after records that depend on them; \
+             the --streaming output may differ from the default two-pass mode, rerun it on a file \
+             without --streaming"
+        );
+    }
     writer.flush()
 }

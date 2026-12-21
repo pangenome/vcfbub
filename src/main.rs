@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process;
 
@@ -71,6 +71,23 @@ fn run() -> io::Result<()> {
         threads,
         debug: cli.debug,
     };
+
+    if is_stdin && io::stdin().is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no input VCF given (use -i FILE, a positional FILE, or pipe it to stdin)",
+        ));
+    }
+    if let (Some(out), Some(inp)) = (cli.output.as_deref(), input_path.as_deref())
+        && !is_stdin
+        && out.exists()
+        && std::fs::canonicalize(out)? == std::fs::canonicalize(inp)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output file is the input file",
+        ));
+    }
 
     let stdout_handle;
     let mut writer: BufWriter<Box<dyn Write>> = match cli.output {

@@ -381,3 +381,54 @@ fn rejects_bcf_and_oversized_bgzf_blocks() {
     assert!(err.to_string().contains("more than 65536"));
     let _ = fs::remove_file(&big_path);
 }
+
+#[test]
+fn streaming_matches_two_pass_on_repeated_ids_and_warns_on_late_parents() {
+    let cfg = FilterConfig {
+        max_level: 0,
+        max_ref_length: 10,
+        ..Default::default()
+    };
+    // The same snarl ID twice: once popped, once a child of a popped snarl.
+    let mut vcf = String::from(VCF_HEADER);
+    vcf.push_str(&make_record("chr1", 100, "P", &"A".repeat(20), "C", "LV=0"));
+    vcf.push_str(&make_record("chr1", 150, "DUP", &"A".repeat(20), "C", "LV=1;PS=Q"));
+    vcf.push_str(&make_record("chr1", 300, "DUP", "A", "G", "LV=1;PS=P"));
+    vcf.push_str(&make_record("chr1", 400, "C2", "A", "G", "LV=1;PS=P"));
+    let two_pass = run_two_pass_str(&vcf, &cfg);
+    assert_eq!(data_ids(&two_pass), vec!["C2"]);
+    assert_eq!(run_streaming_str(&vcf, &cfg), two_pass);
+
+    // A child before its popped parent: streaming drops it and says so on stderr.
+    let mut late = String::from(VCF_HEADER);
+    late.push_str(&make_record("chr1", 100, "child", "A", "G", "LV=1;PS=parent"));
+    late.push_str(&make_record("chr1", 100, "parent", &"A".repeat(20), "C", "LV=0"));
+    assert_eq!(data_ids(&run_two_pass_str(&late, &cfg)), vec!["child"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-l", "0", "-r", "10"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(late.as_bytes()).unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(res.status.success());
+    assert!(data_ids(&String::from_utf8(res.stdout).unwrap()).is_empty());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("1 popped snarl IDs came after"));
+}
+
+#[test]
+fn refuses_output_file_that_is_the_input_file() {
+    let path = temp_path("same.vcf");
+    fs::write(&path, VCF_HEADER).unwrap();
+    let p = path.to_str().unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_vcfbub"))
+        .args(["-i", p, "-o", p])
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(String::from_utf8(res.stderr).unwrap().contains("output file is the input file"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), VCF_HEADER);
+    let _ = fs::remove_file(&path);
+}
