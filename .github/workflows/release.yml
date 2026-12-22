@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload assets to (e.g. v0.1.3); leave empty for build-only'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            static_linux: true
+            specs: "x86_64-unknown-linux-gnu:vcfbub-linux-x86_64:true"
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            static_linux: true
+            specs: "aarch64-unknown-linux-gnu:vcfbub-linux-aarch64:true"
+          - name: macos
+            os: macos-latest
+            static_linux: false
+            specs: "aarch64-apple-darwin:vcfbub-macos-arm64:true x86_64-apple-darwin:vcfbub-macos-x86_64:false"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust targets
+        run: |
+          set -euxo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup update stable
+          rustup default stable
+          for spec in ${{ matrix.specs }}; do
+            IFS=: read -r target _ _ <<< "$spec"
+            rustup target add "$target"
+          done
+
+      - name: Build, verify, and test release binaries
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          for spec in ${{ matrix.specs }}; do
+            IFS=: read -r target asset run_tests <<< "$spec"
+            cargo build --release --locked --target "$target"
+            bin="target/${target}/release/vcfbub"
+            file "$bin"
+            if [ "${{ matrix.static_linux }}" = "true" ]; then
+              ldd "$bin" || true
+              if [ "$(ldd "$bin" 2>&1 | grep -c '\.so' || true)" -ne 0 ]; then
+                echo "ERROR: expected static Linux binary without shared library dependencies"
+                exit 1
+              fi
+            else
+              otool -L "$bin"
+              if otool -L "$bin" | tail -n +2 | grep -qv '/usr/lib/'; then
+                echo "ERROR: macOS binary links unexpected non-system library"
+                exit 1
+              fi
+              case "$target" in
+                aarch64-*) file "$bin" | grep -q 'arm64' ;;
+                x86_64-*)  file "$bin" | grep -q 'x86_64' ;;
+              esac
+            fi
+            if [ "$run_tests" = "true" ]; then
+              "$bin" --version
+              cargo test --release --locked --target "$target"
+            fi
+            cp "$bin" "dist/${asset}"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/vcfbub-*
+          if-no-files-found: error
+
+  publish:
+    name: Upload release assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare assets and checksums
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          cp artifacts/vcfbub-* dist/
+          test "$(ls -1 dist/vcfbub-* | wc -l)" -eq 4
+          # Keep bare `vcfbub` as the static Linux x86_64 binary for backwards compatibility
+          # with v0.1.1/v0.1.3 and downstream consumers (e.g. Cactus downloadPangenomeTools).
+          cp dist/vcfbub-linux-x86_64 dist/vcfbub
+          chmod +x dist/vcfbub dist/vcfbub-*
+          (cd dist && sha256sum vcfbub vcfbub-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          tag="${{ inputs.tag || github.ref_name }}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$tag" --generate-notes
+          fi
+          gh release upload "$tag" dist/* --clobber
