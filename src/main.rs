@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Parser;
+use sirocco::deflate::Level;
 
+use vcfbub::bgzf_writer::BgzfWriter;
 use vcfbub::filter::{FilterConfig, run_streaming, run_two_pass};
-use vcfbub::gzip::InputReader;
+use vcfbub::gzip::{InputFormat, InputReader};
 
 const OUT_BUF_LEN: usize = 256 * 1024;
 
@@ -20,17 +22,25 @@ const OUT_BUF_LEN: usize = 256 * 1024;
              Nesting information must be given in LV (level) and PS (parent snarl) tags."
 )]
 struct Cli {
-    /// Filter this input VCF file (.vcf, .vcf.gz, or '-' for stdin).
+    /// Filter this input VCF/BCF file (.vcf, .vcf.gz, .bcf, or '-' for stdin).
     #[arg(short = 'i', long = "input", value_name = "FILE", conflicts_with = "input_pos")]
     input: Option<PathBuf>,
 
-    /// Input VCF file (.vcf, .vcf.gz, or '-' for stdin). Reads stdin if omitted.
+    /// Input VCF/BCF file (.vcf, .vcf.gz, .bcf, or '-' for stdin). Reads stdin if omitted.
     #[arg(value_name = "FILE")]
     input_pos: Option<PathBuf>,
 
-    /// Write filtered VCF output to FILE instead of stdout.
+    /// Write filtered VCF/BCF output to FILE instead of stdout.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
+
+    /// Output format (bcftools-compatible): v (VCF), z[0-9] (BGZF VCF), b[0-9] (BGZF BCF2), u (uncompressed BGZF BCF2).
+    #[arg(short = 'O', long = "output-type", value_name = "TYPE")]
+    output_type: Option<String>,
+
+    /// BGZF compression level (0..=9) when using -Oz/-Ob or .gz/.bcf output without an explicit level digit.
+    #[arg(long = "compress-level", default_value_t = 4, value_name = "0..9")]
+    compress_level: u8,
 
     /// Filter sites with LV > LEVEL.
     #[arg(short = 'l', long = "max-level", value_name = "LEVEL")]
@@ -48,7 +58,7 @@ struct Cli {
     #[arg(long = "streaming")]
     streaming: bool,
 
-    /// Number of worker threads for parallel BGZF decompression.
+    /// Number of worker threads for parallel BGZF decompression and compression.
     #[arg(short = 't', long = "threads", default_value_t = 1, value_name = "N")]
     threads: usize,
 
@@ -69,9 +79,99 @@ fn same_file(a: &Path, _: &Metadata, b: &Path, _: &Metadata) -> io::Result<bool>
     Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputType {
+    VcfPlain,
+    VcfBgzf(u8),
+    BcfBgzf(u8),
+}
+
+fn parse_output_type(spec: &str, default_level: u8) -> io::Result<OutputType> {
+    let bytes = spec.as_bytes();
+    let parse_level = |rest: &[u8]| -> io::Result<u8> {
+        if rest.is_empty() {
+            return Ok(default_level);
+        }
+        if rest.len() == 1 && rest[0].is_ascii_digit() {
+            return Ok(rest[0] - b'0');
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --output-type '{spec}': expected v, z[0-9], b[0-9], or u"),
+        ))
+    };
+    match bytes.first() {
+        Some(b'v') if bytes.len() == 1 => Ok(OutputType::VcfPlain),
+        Some(b'z') => Ok(OutputType::VcfBgzf(parse_level(&bytes[1..])?)),
+        Some(b'b') => Ok(OutputType::BcfBgzf(parse_level(&bytes[1..])?)),
+        Some(b'u') if bytes.len() == 1 => Ok(OutputType::BcfBgzf(0)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --output-type '{spec}': expected v, z[0-9], b[0-9], or u"),
+        )),
+    }
+}
+
+fn resolve_output_type(
+    explicit: Option<&str>,
+    out_path: Option<&Path>,
+    in_fmt: InputFormat,
+    default_level: u8,
+) -> io::Result<OutputType> {
+    let out_type = if let Some(spec) = explicit {
+        parse_output_type(spec, default_level)?
+    } else if let Some(ext) = out_path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        match ext {
+            "bcf" => OutputType::BcfBgzf(default_level),
+            "gz" => OutputType::VcfBgzf(default_level),
+            "vcf" => OutputType::VcfPlain,
+            _ => match in_fmt {
+                InputFormat::Vcf => OutputType::VcfPlain,
+                InputFormat::Bcf => OutputType::BcfBgzf(default_level),
+            },
+        }
+    } else {
+        match in_fmt {
+            InputFormat::Vcf => OutputType::VcfPlain,
+            InputFormat::Bcf => OutputType::BcfBgzf(default_level),
+        }
+    };
+
+    match (in_fmt, out_type) {
+        (InputFormat::Vcf, OutputType::BcfBgzf(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot write BCF output from VCF input; convert input to BCF or use -Ov/-Oz",
+        )),
+        (InputFormat::Bcf, OutputType::VcfPlain | OutputType::VcfBgzf(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot write VCF output from BCF input; convert input to VCF or use -Ob/-Ou",
+        )),
+        _ => Ok(out_type),
+    }
+}
+
+fn run_with_writer<W: Write>(
+    writer: &mut W,
+    streaming_reader: Option<&mut InputReader<'_>>,
+    two_pass_path: Option<&Path>,
+    config: &FilterConfig,
+) -> io::Result<()> {
+    if let Some(reader) = streaming_reader {
+        run_streaming(reader, writer, config)
+    } else {
+        run_two_pass(two_pass_path.unwrap(), writer, config)
+    }
+}
+
 fn run() -> io::Result<()> {
     let cli = Cli::parse();
     let threads = cli.threads.max(1);
+    if cli.compress_level > 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--compress-level must be between 0 and 9",
+        ));
+    }
 
     let input_path = cli.input.or(cli.input_pos);
     let is_stdin = input_path.as_deref().is_none_or(|p| p.as_os_str() == "-");
@@ -87,7 +187,7 @@ fn run() -> io::Result<()> {
     if is_stdin && io::stdin().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "no input VCF given (use -i FILE, a positional FILE, or pipe it to stdin)",
+            "no input VCF/BCF given (use -i FILE, a positional FILE, or pipe it to stdin)",
         ));
     }
     // Check the input before -o creates (and truncates) the output file.
@@ -110,28 +210,48 @@ fn run() -> io::Result<()> {
         }
     }
 
-    let stdout_handle;
-    let mut writer: BufWriter<Box<dyn Write>> = match cli.output {
-        Some(ref out_path) => {
-            let file = File::create(out_path)?;
-            BufWriter::with_capacity(OUT_BUF_LEN, Box::new(file))
-        }
-        None => {
-            stdout_handle = io::stdout();
-            BufWriter::with_capacity(OUT_BUF_LEN, Box::new(stdout_handle.lock()))
-        }
+    let mut streaming_reader = if is_stdin {
+        Some(InputReader::from_stdin(threads)?)
+    } else if cli.streaming {
+        Some(InputReader::from_path(input_path.as_deref().unwrap(), threads)?)
+    } else {
+        None
     };
 
-    if is_stdin {
-        let mut reader = InputReader::from_stdin(threads)?;
-        run_streaming(&mut reader, &mut writer, &config)
-    } else if cli.streaming {
-        let path = input_path.as_deref().unwrap();
-        let mut reader = InputReader::from_path(path, threads)?;
-        run_streaming(&mut reader, &mut writer, &config)
-    } else {
-        let path = input_path.as_deref().unwrap();
-        run_two_pass(path, &mut writer, &config)
+    let in_fmt = match streaming_reader.as_mut() {
+        Some(reader) => reader.peek_format()?,
+        None => InputReader::from_path(input_path.as_deref().unwrap(), 1)?.peek_format()?,
+    };
+    let out_type = resolve_output_type(
+        cli.output_type.as_deref(),
+        cli.output.as_deref(),
+        in_fmt,
+        cli.compress_level,
+    )?;
+
+    let raw_out: Box<dyn Write + Send> = match cli.output {
+        Some(ref out_path) => Box::new(File::create(out_path)?),
+        None => Box::new(io::stdout()),
+    };
+    let mut buf_out = BufWriter::with_capacity(OUT_BUF_LEN, raw_out);
+
+    match out_type {
+        OutputType::VcfPlain => run_with_writer(
+            &mut buf_out,
+            streaming_reader.as_mut(),
+            input_path.as_deref(),
+            &config,
+        ),
+        OutputType::VcfBgzf(level) | OutputType::BcfBgzf(level) => {
+            let mut bgzf = BgzfWriter::new(buf_out, Level::new(level), threads);
+            run_with_writer(
+                &mut bgzf,
+                streaming_reader.as_mut(),
+                input_path.as_deref(),
+                &config,
+            )?;
+            bgzf.finish()
+        }
     }
 }
 

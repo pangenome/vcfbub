@@ -5,7 +5,8 @@ use std::path::Path;
 use memchr::{memchr, memchr_iter};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::gzip::InputReader;
+use crate::bcf::{filter_bcf_to, for_each_bcf_record, parse_bcf_filter_fields, parse_bcf_id_and_ps};
+use crate::gzip::{InputFormat, InputReader};
 use crate::vcf::{compute_ref_and_max_allele, parse_lv, parse_ps, parse_vcf_fields};
 
 const FLAG_KEEP: u8 = 1;
@@ -33,12 +34,127 @@ impl Default for FilterConfig {
 }
 
 #[inline]
-fn log_popped(id: &[u8], pos: u64) {
-    eprintln!(
-        "popped {} {}",
-        String::from_utf8_lossy(id),
-        pos.saturating_sub(1)
-    );
+fn log_popped(id: &[u8], pos_0based: u64) {
+    eprintln!("popped {} {}", String::from_utf8_lossy(id), pos_0based);
+}
+
+struct TwoPassState {
+    flags: Vec<u8>,
+    popped_bubbles: FxHashSet<Box<[u8]>>,
+}
+
+impl TwoPassState {
+    fn new() -> Self {
+        Self {
+            flags: Vec::new(),
+            popped_bubbles: FxHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn record_pass1(
+        &mut self,
+        pos_0based: u64,
+        id: &[u8],
+        popped: bool,
+        level: i32,
+        config: &FilterConfig,
+    ) {
+        if popped {
+            if config.debug {
+                log_popped(id, pos_0based);
+            }
+            self.popped_bubbles.insert(Box::from(id));
+            self.flags.push(FLAG_POPPED);
+        } else {
+            self.flags.push(u8::from(level <= config.max_level));
+        }
+    }
+
+    #[inline]
+    fn keep_pass2<'a>(
+        &self,
+        flag: u8,
+        lookup: impl FnOnce() -> io::Result<(&'a [u8], Option<&'a [u8]>)>,
+    ) -> io::Result<bool> {
+        if flag & FLAG_KEEP != 0 {
+            return Ok(true);
+        }
+        if (flag & FLAG_POPPED != 0) || self.popped_bubbles.is_empty() {
+            return Ok(false);
+        }
+        let (id, ps) = lookup()?;
+        Ok(ps.is_some_and(|p| self.popped_bubbles.contains(p)) && !self.popped_bubbles.contains(id))
+    }
+}
+
+struct StreamingState {
+    popped_bubbles: FxHashSet<Box<[u8]>>,
+    // Hashes of the PS of records dropped by -l and of the IDs of rescued records:
+    // if one of these IDs is popped later, the two-pass mode would decide differently.
+    dropped_parents: FxHashSet<u64>,
+    rescued_ids: FxHashSet<u64>,
+    late_pops: usize,
+}
+
+impl StreamingState {
+    fn new() -> Self {
+        Self {
+            popped_bubbles: FxHashSet::default(),
+            dropped_parents: FxHashSet::default(),
+            rescued_ids: FxHashSet::default(),
+            late_pops: 0,
+        }
+    }
+
+    #[inline]
+    fn keep(
+        &mut self,
+        pos_0based: u64,
+        id: &[u8],
+        popped: bool,
+        level: i32,
+        ps: Option<&[u8]>,
+        config: &FilterConfig,
+    ) -> bool {
+        if popped {
+            if config.debug {
+                log_popped(id, pos_0based);
+            }
+            let h = FxBuildHasher.hash_one(id);
+            if self.dropped_parents.contains(&h) || self.rescued_ids.contains(&h) {
+                self.late_pops += 1;
+            }
+            self.popped_bubbles.insert(Box::from(id));
+            return false;
+        }
+        if level <= config.max_level {
+            return true;
+        }
+        let Some(ps) = ps else {
+            return false;
+        };
+        if !self.popped_bubbles.contains(ps) {
+            self.dropped_parents.insert(FxBuildHasher.hash_one(ps));
+            return false;
+        }
+        if self.popped_bubbles.contains(id) {
+            return false;
+        }
+        self.rescued_ids.insert(FxBuildHasher.hash_one(id));
+        true
+    }
+
+    fn warn_if_late_pops(&self) {
+        if self.late_pops > 0 {
+            eprintln!(
+                "[vcfbub] warning: {} popped snarl IDs came after records that depend on them; \
+                 the --streaming output may differ from the default two-pass mode, rerun it on a file \
+                 without --streaming",
+                self.late_pops
+            );
+        }
+    }
 }
 
 fn for_each_line(
@@ -194,20 +310,32 @@ fn filter_lines_to<W: Write>(
     Ok(())
 }
 
-/// Runs the two-pass bubble filter matching `vcfbub 0.1.2`.
+/// Runs the two-pass bubble filter matching `vcfbub 0.1.2` (VCF or BCF2, format-preserving).
 pub fn run_two_pass<W: Write>(
+    input_path: &Path,
+    writer: &mut W,
+    config: &FilterConfig,
+) -> io::Result<()> {
+    let threads = config.threads.max(1);
+    let mut r1 = InputReader::from_path(input_path, threads)?;
+    match r1.peek_format()? {
+        InputFormat::Vcf => run_two_pass_vcf(&mut r1, input_path, writer, config),
+        InputFormat::Bcf => run_two_pass_bcf(&mut r1, input_path, writer, config),
+    }
+}
+
+fn run_two_pass_vcf<W: Write>(
+    r1: &mut InputReader<'_>,
     input_path: &Path,
     writer: &mut W,
     config: &FilterConfig,
 ) -> io::Result<()> {
     let need_alt = config.max_allele_length != usize::MAX;
     let threads = config.threads.max(1);
-    let mut flags: Vec<u8> = Vec::new();
-    let mut popped_bubbles: FxHashSet<Box<[u8]>> = FxHashSet::default();
+    let mut state = TwoPassState::new();
     let mut scratch = Vec::new();
 
-    let mut r1 = InputReader::from_path(input_path, threads)?;
-    for_each_line(&mut r1, &mut scratch, |line| {
+    for_each_line(r1, &mut scratch, |line| {
         if line[0] == b'#' {
             return Ok(());
         }
@@ -215,58 +343,93 @@ pub fn run_two_pass<W: Write>(
         let level = parse_lv(fields.info)?;
         let (ref_length, max_length) =
             compute_ref_and_max_allele(fields.ref_allele, fields.alt_field, need_alt);
-
-        if max_length > config.max_allele_length || ref_length > config.max_ref_length {
-            if config.debug {
-                log_popped(fields.id, fields.pos);
-            }
-            popped_bubbles.insert(Box::from(fields.id));
-            flags.push(FLAG_POPPED);
-        } else {
-            flags.push(u8::from(level <= config.max_level));
-        }
+        let popped = max_length > config.max_allele_length || ref_length > config.max_ref_length;
+        state.record_pass1(
+            fields.pos.saturating_sub(1),
+            fields.id,
+            popped,
+            level,
+            config,
+        );
         Ok(())
     })?;
 
-    let no_popped = popped_bubbles.is_empty();
     let mut idx2 = 0usize;
-
     let mut r2 = InputReader::from_path(input_path, threads)?;
     filter_lines_to(&mut r2, writer, &mut scratch, |line| {
         if line[0] == b'#' {
             return Ok(true);
         }
-        let f = flags[idx2];
+        let f = state.flags[idx2];
         idx2 += 1;
-
-        if f & FLAG_KEEP != 0 {
-            return Ok(true);
-        }
-        if (f & FLAG_POPPED != 0) || no_popped {
-            return Ok(false);
-        }
-        let fields = parse_vcf_fields(line)?;
-        Ok(parse_ps(fields.info).is_some_and(|ps| popped_bubbles.contains(ps))
-            && !popped_bubbles.contains(fields.id))
+        state.keep_pass2(f, || {
+            let fields = parse_vcf_fields(line)?;
+            Ok((fields.id, parse_ps(fields.info)))
+        })
     })?;
 
     writer.flush()
 }
 
-/// Runs single-pass streaming filtering matching `vcfbub 0.1.2`
-/// (assumes parent snarls precede their children).
+fn run_two_pass_bcf<W: Write>(
+    r1: &mut InputReader<'_>,
+    input_path: &Path,
+    writer: &mut W,
+    config: &FilterConfig,
+) -> io::Result<()> {
+    let threads = config.threads.max(1);
+    let mut state = TwoPassState::new();
+    let mut scratch = Vec::new();
+
+    for_each_bcf_record(r1, &mut scratch, |ids, shared| {
+        let fields = parse_bcf_filter_fields(
+            shared,
+            ids,
+            config.max_ref_length,
+            config.max_allele_length,
+            false,
+        )?;
+        state.record_pass1(
+            fields.pos_0based,
+            fields.id,
+            fields.popped,
+            fields.lv,
+            config,
+        );
+        Ok(())
+    })?;
+
+    let mut idx2 = 0usize;
+    let mut r2 = InputReader::from_path(input_path, threads)?;
+    filter_bcf_to(&mut r2, writer, &mut scratch, |ids, shared| {
+        let f = state.flags[idx2];
+        idx2 += 1;
+        state.keep_pass2(f, || parse_bcf_id_and_ps(shared, ids.ps_id))
+    })?;
+
+    writer.flush()
+}
+
+/// Runs single-pass streaming filtering matching `vcfbub 0.1.2` (VCF or BCF2, format-preserving;
+/// assumes parent snarls precede their children).
 pub fn run_streaming<W: Write>(
     reader: &mut InputReader<'_>,
     writer: &mut W,
     config: &FilterConfig,
 ) -> io::Result<()> {
+    match reader.peek_format()? {
+        InputFormat::Vcf => run_streaming_vcf(reader, writer, config),
+        InputFormat::Bcf => run_streaming_bcf(reader, writer, config),
+    }
+}
+
+fn run_streaming_vcf<W: Write>(
+    reader: &mut InputReader<'_>,
+    writer: &mut W,
+    config: &FilterConfig,
+) -> io::Result<()> {
     let need_alt = config.max_allele_length != usize::MAX;
-    let mut popped_bubbles: FxHashSet<Box<[u8]>> = FxHashSet::default();
-    // Hashes of the PS of records dropped by -l and of the IDs of rescued records:
-    // if one of these IDs is popped later, the two-pass mode would decide differently.
-    let mut dropped_parents: FxHashSet<u64> = FxHashSet::default();
-    let mut rescued_ids: FxHashSet<u64> = FxHashSet::default();
-    let mut late_pops = 0usize;
+    let mut state = StreamingState::new();
     let mut scratch = Vec::new();
 
     filter_lines_to(reader, writer, &mut scratch, |line| {
@@ -276,43 +439,63 @@ pub fn run_streaming<W: Write>(
         let fields = parse_vcf_fields(line)?;
         let (ref_length, max_length) =
             compute_ref_and_max_allele(fields.ref_allele, fields.alt_field, need_alt);
-
-        if max_length > config.max_allele_length || ref_length > config.max_ref_length {
-            if config.debug {
-                log_popped(fields.id, fields.pos);
-            }
-            let h = FxBuildHasher.hash_one(fields.id);
-            if dropped_parents.contains(&h) || rescued_ids.contains(&h) {
-                late_pops += 1;
-            }
-            popped_bubbles.insert(Box::from(fields.id));
-            return Ok(false);
+        let popped = max_length > config.max_allele_length || ref_length > config.max_ref_length;
+        if popped {
+            return Ok(state.keep(
+                fields.pos.saturating_sub(1),
+                fields.id,
+                true,
+                0,
+                None,
+                config,
+            ));
         }
-
         let level = parse_lv(fields.info)?;
-        if level <= config.max_level {
-            return Ok(true);
-        }
-        let Some(ps) = parse_ps(fields.info) else {
-            return Ok(false);
+        let ps = if level > config.max_level {
+            parse_ps(fields.info)
+        } else {
+            None
         };
-        if !popped_bubbles.contains(ps) {
-            dropped_parents.insert(FxBuildHasher.hash_one(ps));
-            return Ok(false);
-        }
-        if popped_bubbles.contains(fields.id) {
-            return Ok(false);
-        }
-        rescued_ids.insert(FxBuildHasher.hash_one(fields.id));
-        Ok(true)
+        Ok(state.keep(
+            fields.pos.saturating_sub(1),
+            fields.id,
+            false,
+            level,
+            ps,
+            config,
+        ))
     })?;
 
-    if late_pops > 0 {
-        eprintln!(
-            "[vcfbub] warning: {late_pops} popped snarl IDs came after records that depend on them; \
-             the --streaming output may differ from the default two-pass mode, rerun it on a file \
-             without --streaming"
-        );
-    }
+    state.warn_if_late_pops();
+    writer.flush()
+}
+
+fn run_streaming_bcf<W: Write>(
+    reader: &mut InputReader<'_>,
+    writer: &mut W,
+    config: &FilterConfig,
+) -> io::Result<()> {
+    let mut state = StreamingState::new();
+    let mut scratch = Vec::new();
+
+    filter_bcf_to(reader, writer, &mut scratch, |ids, shared| {
+        let fields = parse_bcf_filter_fields(
+            shared,
+            ids,
+            config.max_ref_length,
+            config.max_allele_length,
+            true,
+        )?;
+        Ok(state.keep(
+            fields.pos_0based,
+            fields.id,
+            fields.popped,
+            fields.lv,
+            fields.ps,
+            config,
+        ))
+    })?;
+
+    state.warn_if_late_pops();
     writer.flush()
 }

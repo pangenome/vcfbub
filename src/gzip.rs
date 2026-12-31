@@ -68,7 +68,7 @@ impl<R: BufRead> MultiGzipReader<R> {
         }
     }
 
-    fn for_each_chunk(&mut self, mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    fn next_chunk_range(&mut self) -> io::Result<Option<(usize, usize)>> {
         if self.buf.is_empty() {
             self.buf = vec![0; BUF_LEN];
         }
@@ -76,7 +76,7 @@ impl<R: BufRead> MultiGzipReader<R> {
             let input = self.inner.fill_buf()?;
             let input_empty = input.is_empty();
             if input_empty && self.member_done {
-                return Ok(());
+                return Ok(None);
             }
             if self.member_done {
                 self.pos = 0;
@@ -90,14 +90,31 @@ impl<R: BufRead> MultiGzipReader<R> {
             let p = self.decoder.decompress(input, &mut self.buf, input_empty)?;
             let (consumed, out_len, done, full) = (p.consumed, p.output.len(), p.done, p.full);
             self.inner.consume(consumed);
-            let out_slice = &self.buf[self.pos..self.pos + out_len];
+            let start = self.pos;
             self.pos += out_len;
             self.member_done = done;
             self.full = full;
-            if !out_slice.is_empty() {
-                on_chunk(out_slice)?;
+            if out_len > 0 {
+                return Ok(Some((start, start + out_len)));
             }
         }
+    }
+
+    fn read_prefix(&mut self, dst: &mut Vec<u8>, min_len: usize) -> io::Result<()> {
+        while dst.len() < min_len {
+            let Some((start, end)) = self.next_chunk_range()? else {
+                break;
+            };
+            dst.extend_from_slice(&self.buf[start..end]);
+        }
+        Ok(())
+    }
+
+    fn for_each_chunk(&mut self, mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        while let Some((start, end)) = self.next_chunk_range()? {
+            on_chunk(&self.buf[start..end])?;
+        }
+        Ok(())
     }
 }
 
@@ -422,14 +439,27 @@ fn for_each_bgzf_chunk_parallel<R: BufRead + Send>(
     })
 }
 
-/// Auto-detecting buffered reader for plain text, gzip, and BGZF inputs.
-pub enum InputReader<'a> {
+/// Decompressed input format detected by peeking the stream header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    Vcf,
+    Bcf,
+}
+
+enum InputKind<'a> {
     Plain(Box<dyn BufRead + Send + 'a>),
     Gzip(MultiGzipReader<Box<dyn BufRead + Send + 'a>>),
     Bgzf {
         inner: Box<dyn BufRead + Send + 'a>,
         threads: usize,
     },
+}
+
+/// Auto-detecting buffered reader for plain text, gzip, and BGZF inputs (VCF or BCF2).
+pub struct InputReader<'a> {
+    kind: InputKind<'a>,
+    prefix: Vec<u8>,
+    cached_format: Option<InputFormat>,
 }
 
 impl<'a> InputReader<'a> {
@@ -445,33 +475,104 @@ impl<'a> InputReader<'a> {
         let mut buf: Box<dyn BufRead + Send + 'a> =
             Box::new(BufReader::with_capacity(BUF_LEN, reader));
         let peek = buf.fill_buf()?;
-        if peek.len() >= 2 && peek[..2] == GZIP_MAGIC {
+        let kind = if peek.len() >= 2 && peek[..2] == GZIP_MAGIC {
             if parse_bgzf_block_size(peek).is_some() {
-                Ok(Self::Bgzf {
+                InputKind::Bgzf {
                     inner: buf,
                     threads: threads.max(1),
-                })
+                }
             } else {
-                Ok(Self::Gzip(MultiGzipReader::new(buf)))
+                InputKind::Gzip(MultiGzipReader::new(buf))
             }
         } else {
-            Ok(Self::Plain(buf))
+            InputKind::Plain(buf)
+        };
+        Ok(Self {
+            kind,
+            prefix: Vec::new(),
+            cached_format: None,
+        })
+    }
+
+    /// Peeks the first 5 decompressed bytes (buffering them for subsequent streaming)
+    /// to classify the input as VCF or BCF2 (`BCF\x02\x01` / `BCF\x02\x02`).
+    pub fn peek_format(&mut self) -> io::Result<InputFormat> {
+        if let Some(fmt) = self.cached_format {
+            return Ok(fmt);
         }
+        match &mut self.kind {
+            InputKind::Plain(r) => {
+                while self.prefix.len() < 5 {
+                    let avail = r.fill_buf()?;
+                    if avail.is_empty() {
+                        break;
+                    }
+                    let take = avail.len().min(64 * 1024);
+                    self.prefix.extend_from_slice(&avail[..take]);
+                    r.consume(take);
+                }
+            }
+            InputKind::Gzip(r) => {
+                r.read_prefix(&mut self.prefix, 5)?;
+            }
+            InputKind::Bgzf { inner, .. } => {
+                let mut decoder = Box::new(Decoder::new(Format::Gzip));
+                let mut blk = Vec::with_capacity(64 * 1024);
+                let mut out = vec![0u8; BGZF_MAX_BLOCK];
+                while self.prefix.len() < 5 {
+                    blk.clear();
+                    let Some(isize) = read_bgzf_block(inner, &mut blk)? else {
+                        break;
+                    };
+                    if isize == 0 {
+                        continue;
+                    }
+                    decode_bgzf_block_oneshot(&mut decoder, &blk, &mut out, isize)?;
+                    self.prefix.extend_from_slice(&out[..isize]);
+                }
+            }
+        }
+        let fmt = if self.prefix.starts_with(b"BCF") {
+            if self.prefix.len() < 5 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated BCF header",
+                ));
+            }
+            if self.prefix[3] != 2 || (self.prefix[4] != 1 && self.prefix[4] != 2) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported BCF version {}.{}; only BCF 2.1 and 2.2 are supported",
+                        self.prefix[3], self.prefix[4]
+                    ),
+                ));
+            }
+            InputFormat::Bcf
+        } else {
+            InputFormat::Vcf
+        };
+        self.cached_format = Some(fmt);
+        Ok(fmt)
     }
 
     /// Streams raw decompressed byte chunks directly to `on_chunk`.
     #[inline]
     pub fn for_each_chunk(
         &mut self,
-        on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
+        mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        match self {
-            Self::Plain(r) => for_each_buf_chunk(r, on_chunk),
-            Self::Gzip(r) => r.for_each_chunk(on_chunk),
-            Self::Bgzf { inner, threads } if *threads <= 1 => {
+        if !self.prefix.is_empty() {
+            let pre = std::mem::take(&mut self.prefix);
+            on_chunk(&pre)?;
+        }
+        match &mut self.kind {
+            InputKind::Plain(r) => for_each_buf_chunk(r, on_chunk),
+            InputKind::Gzip(r) => r.for_each_chunk(on_chunk),
+            InputKind::Bgzf { inner, threads } if *threads <= 1 => {
                 for_each_bgzf_chunk_seq(inner, on_chunk)
             }
-            Self::Bgzf { inner, threads } => {
+            InputKind::Bgzf { inner, threads } => {
                 for_each_bgzf_chunk_parallel(inner, *threads, on_chunk)
             }
         }
